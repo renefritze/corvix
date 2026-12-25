@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from corvix.config import ContextPredicate, MatchCriteria, Rule, RuleAction, RuleSet
+from corvix.config import ContextPredicate, MatchCriteria, Rule, RuleAction, RuleSet, load_config
 from corvix.domain import Notification
 from corvix.rules import evaluate_rules, matches_criteria
 
@@ -29,6 +30,37 @@ def _make_notification(
         unread=unread,
         updated_at=updated_at or NOW,
     )
+
+
+def test_example_viewer_and_dependabot_rules() -> None:
+    config = load_config(Path(__file__).resolve().parents[2] / "config" / "corvix.example.yaml")
+    assert not config.github.accounts[0].login
+    context = {
+        "github": {
+            "pr_state": {
+                "merged": True,
+                "author": {"login": "alice"},
+                "viewer_is_author": False,
+                "viewer_review_state": "APPROVED",
+                "labels": [],
+            }
+        }
+    }
+    result = evaluate_rules(_make_notification(reason="comment"), 10, config.rules, context=context)
+    assert "mute-merged-prs-not-mine" in result.matched_rules
+    assert "mute-pr-updates-while-approved" in result.matched_rules
+    mention = evaluate_rules(_make_notification(reason="mention"), 10, config.rules, context=context)
+    assert "mute-pr-updates-while-approved" not in mention.matched_rules
+
+    context["github"]["pr_state"].update(
+        {"merged": False, "author": {"login": "dependabot[bot]"}, "viewer_review_state": "DISMISSED"}
+    )
+    normal = evaluate_rules(_make_notification(reason="comment"), 10, config.rules, context=context)
+    assert normal.score_multiplier == 0.1
+    assert "mute-pr-updates-while-approved" not in normal.matched_rules
+    context["github"]["pr_state"]["labels"] = ["security"]
+    security = evaluate_rules(_make_notification(reason="comment"), 10, config.rules, context=context)
+    assert security.score_multiplier == 2.0
 
 
 # --- matches_criteria ---
@@ -380,3 +412,38 @@ def test_multiple_matching_rules_all_collected() -> None:
 def test_now_defaults_to_current_time() -> None:
     result = evaluate_rules(_make_notification(), score=0.0, rules=RuleSet())
     assert result.matched_rules == []
+
+
+def test_reason_not_in_match() -> None:
+    assert (
+        matches_criteria(
+            MatchCriteria(reason_not_in=["author"]), _make_notification(reason="mention"), score=0.0, now=NOW
+        )
+        is True
+    )
+
+
+def test_reason_not_in_no_match() -> None:
+    assert (
+        matches_criteria(
+            MatchCriteria(reason_not_in=["author"]), _make_notification(reason="author"), score=0.0, now=NOW
+        )
+        is False
+    )
+
+
+def test_score_multiplier_last_matching_rule_wins() -> None:
+    rules = RuleSet(
+        global_rules=[
+            Rule(name="down", match=MatchCriteria(), score_multiplier=0.1),
+            Rule(name="boost", match=MatchCriteria(), score_multiplier=2.0),
+        ]
+    )
+    result = evaluate_rules(_make_notification(), score=10.0, rules=rules, now=NOW)
+    assert result.score_multiplier == 2.0
+
+
+def test_score_multiplier_defaults_to_one_without_matching_multiplier() -> None:
+    rules = RuleSet(global_rules=[Rule(name="plain", match=MatchCriteria())])
+    result = evaluate_rules(_make_notification(), score=10.0, rules=rules, now=NOW)
+    assert result.score_multiplier == 1.0
