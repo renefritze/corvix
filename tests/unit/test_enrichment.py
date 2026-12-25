@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from corvix.domain import Notification
 from corvix.pipeline.base import JsonFetchClient
 from corvix.pipeline.provider import PipelineContext
@@ -323,7 +325,7 @@ def test_pr_state_provider_omits_viewer_fields_without_login() -> None:
     assert client.calls == [subject_url]
 
 
-def test_pr_state_provider_viewer_review_state_none_on_fetch_failure() -> None:
+def test_pr_state_provider_viewer_review_state_unknown_on_fetch_failure(caplog: pytest.LogCaptureFixture) -> None:
     provider = GitHubPRStateProvider(timeout_seconds=2.0)
     subject_url = "https://api.example.com/repos/org/repo/pulls/222"
 
@@ -353,5 +355,53 @@ def test_pr_state_provider_viewer_review_state_none_on_fetch_failure() -> None:
         ctx=context,
     )
 
-    assert payload["viewer_review_state"] == "NONE"
+    assert "viewer_review_state" not in payload
     assert payload["state"] == "open"
+    assert "Failed to fetch complete PR reviews for thread 1" in caplog.text
+    assert "boom" in caplog.text
+
+
+def test_pr_state_provider_fetches_all_review_pages() -> None:
+    subject_url = "https://api.example.com/repos/org/repo/pulls/222"
+    client = _FakeClient(
+        responses={
+            subject_url: {"user": {"login": "alice"}},
+            f"{subject_url}/reviews?per_page=100": [{"user": {"login": "rene"}, "state": "APPROVED"}] * 100,
+            f"{subject_url}/reviews?per_page=100&page=2": [
+                {"user": {"login": "RENE"}, "state": "CHANGES_REQUESTED"},
+                {"user": {"login": "rene"}, "state": "COMMENTED"},
+            ],
+        },
+        account_login="rene",
+    )
+    payload = GitHubPRStateProvider().enrich(
+        notification=_notification(subject_type="PullRequest", subject_url=subject_url),
+        client=client,
+        ctx=PipelineContext(max_requests_per_cycle=3),
+    )
+
+    assert payload["viewer_review_state"] == "CHANGES_REQUESTED"
+    assert client.calls[-1] == f"{subject_url}/reviews?per_page=100&page=2"
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_pr_state_provider_incomplete_reviews_are_unknown(caplog: pytest.LogCaptureFixture, *, malformed: bool) -> None:
+    subject_url = "https://api.example.com/repos/org/repo/pulls/222"
+    client = _FakeClient(
+        responses={
+            subject_url: {"state": "open", "user": {"login": "alice"}},
+            f"{subject_url}/reviews?per_page=100": [{"user": {"login": "rene"}, "state": "APPROVED"}] * 100,
+            f"{subject_url}/reviews?per_page=100&page=2": {} if malformed else [],
+        },
+        account_login="rene",
+    )
+    payload = GitHubPRStateProvider().enrich(
+        notification=_notification(subject_type="PullRequest", subject_url=subject_url),
+        client=client,
+        ctx=PipelineContext(max_requests_per_cycle=3 if malformed else 2),
+    )
+
+    assert "viewer_review_state" not in payload
+    assert payload["state"] == "open"
+    assert "Failed to fetch complete PR reviews" in caplog.text
+    assert ("Invalid PR reviews response" if malformed else "budget exhausted") in caplog.text

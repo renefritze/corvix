@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from corvix.config import ContextPredicate, MatchCriteria, Rule, RuleAction, RuleSet
+from corvix.config import ContextPredicate, MatchCriteria, Rule, RuleAction, RuleSet, load_config
 from corvix.domain import Notification
 from corvix.rules import evaluate_rules, matches_criteria
 
@@ -29,6 +30,37 @@ def _make_notification(
         unread=unread,
         updated_at=updated_at or NOW,
     )
+
+
+def test_example_viewer_and_dependabot_rules() -> None:
+    config = load_config(Path(__file__).resolve().parents[2] / "config" / "corvix.example.yaml")
+    assert not config.github.accounts[0].login
+    context = {
+        "github": {
+            "pr_state": {
+                "merged": True,
+                "author": {"login": "alice"},
+                "viewer_is_author": False,
+                "viewer_review_state": "APPROVED",
+                "labels": [],
+            }
+        }
+    }
+    result = evaluate_rules(_make_notification(reason="comment"), 10, config.rules, context=context)
+    assert "mute-merged-prs-not-mine" in result.matched_rules
+    assert "mute-pr-updates-while-approved" in result.matched_rules
+    mention = evaluate_rules(_make_notification(reason="mention"), 10, config.rules, context=context)
+    assert "mute-pr-updates-while-approved" not in mention.matched_rules
+
+    context["github"]["pr_state"].update(
+        {"merged": False, "author": {"login": "dependabot[bot]"}, "viewer_review_state": "DISMISSED"}
+    )
+    normal = evaluate_rules(_make_notification(reason="comment"), 10, config.rules, context=context)
+    assert normal.score_multiplier == 0.1
+    assert "mute-pr-updates-while-approved" not in normal.matched_rules
+    context["github"]["pr_state"]["labels"] = ["security"]
+    security = evaluate_rules(_make_notification(reason="comment"), 10, config.rules, context=context)
+    assert security.score_multiplier == 2.0
 
 
 # --- matches_criteria ---

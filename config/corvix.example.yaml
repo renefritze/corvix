@@ -16,8 +16,8 @@ github:
     api_base_url: https://api.github.com
     # Optional GitHub username for viewer-aware rule context:
     # github.pr_state.viewer_is_author / viewer_review_state
-    # (requires one extra reviews request per PR notification).
-    login: your-github-username
+    # (requires at least one extra reviews request per PR notification).
+    # login: your-github-username
 
 # Polling behavior for fetching notifications from GitHub.
 polling:
@@ -86,6 +86,50 @@ scoring:
 rules:
   # Rules applied to all repositories.
   global:
+  - name: mute-merged-prs-not-mine
+    match:
+      subject_type_in: ["PullRequest"]
+      context:
+      - path: github.pr_state.merged
+        op: equals
+        value: true
+      - path: github.pr_state.author.login
+        op: exists
+      - path: github.pr_state.viewer_is_author
+        op: equals
+        value: false
+    exclude_from_dashboards: true
+  - name: mute-pr-updates-while-approved
+    match:
+      subject_type_in: ["PullRequest"]
+      reason_not_in: ["mention", "team_mention", "review_requested"]
+      context:
+      - path: github.pr_state.viewer_review_state
+        op: equals
+        value: APPROVED
+    exclude_from_dashboards: true
+  - name: downweight-dependabot-prs
+    match:
+      subject_type_in: ["PullRequest"]
+      context:
+      - path: github.pr_state.author.login
+        op: equals
+        value: dependabot[bot]
+        case_insensitive: true
+    score_multiplier: 0.1
+  - name: boost-dependabot-security-prs
+    match:
+      subject_type_in: ["PullRequest"]
+      context:
+      - path: github.pr_state.author.login
+        op: equals
+        value: dependabot[bot]
+        case_insensitive: true
+      - path: github.pr_state.labels
+        op: contains
+        value: security
+        case_insensitive: true
+    score_multiplier: 2.0
   # Rule name appears in matched_rules for traceability.
   - name: mute-bot-noise
     # Match criteria: all provided fields must match.
